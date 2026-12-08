@@ -1,164 +1,176 @@
-//! SigmaOS-user-expiration — CLI over the persistent user store.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! sigmaos-user-expiry — account/password aging inspector.
 //!
-//! Commands:
-//!   user add <id> <name> [kind] [detail]
-//!   user list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
+//! Usage:
+//!   sigmaos-user-expiry check <user>
+//!   sigmaos-user-expiry shadow <file>     # parse a shadow-format file
+//!   sigmaos-user-expiry list              # all login-capable users
 //!
-//! Store location: `--store PATH`, `$SIGMAOS_USER_EXPIRATION_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/user-expiration.db`.
+//! `check` shells out to `chage -l`; `shadow` parses raw shadow aging
+//! fields (needs read access to the file). Env SIGMAOS_CHAGE overrides
+//! the chage binary.
 
-use std::path::PathBuf;
-use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use user_expiration::{Event, User, UserExpiration};
-
-fn fail(msg: impl std::fmt::Display) -> ExitCode {
-    eprintln!("sigmaos-user-expiration: {msg}");
-    ExitCode::FAILURE
-}
+use std::io::Read;
+use std::process::Command;
+use user_expiration as lib;
 
 fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-user-expiration [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 user add <id> <name> [kind] [detail]\n\
-         \x20 user list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
+    eprintln!("usage: sigmaos-user-expiry <check|shadow|list> [args]");
     std::process::exit(2);
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_USER_EXPIRATION_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/user-expiration.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/user-expiration.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("user-expiration.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
+fn chage(user: &str) -> Result<String, String> {
+    let prog = std::env::var("SIGMAOS_CHAGE").unwrap_or_else(|_| "chage".into());
+    let out = Command::new(&prog)
+        .args(["-l", user])
+        .output()
+        .map_err(|e| format!("{prog}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "chage failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
-    Ok((path, rest))
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn print_aging(user: &str, a: &lib::Aging) {
+    println!("user:              {user}");
+    println!(
+        "last change:       {}",
+        a.last_change.as_deref().unwrap_or("never")
+    );
+    println!(
+        "password expires:  {}",
+        a.password_expires.as_deref().unwrap_or("never")
+    );
+    println!(
+        "account expires:   {}",
+        a.account_expires.as_deref().unwrap_or("never")
+    );
+    println!(
+        "days until expiry: {}",
+        a.days_until_expiry
+            .map(|d| d.to_string())
+            .unwrap_or_else(|| "never".into())
+    );
+    println!(
+        "min/max/warn:      {}/{}/{}",
+        a.min_days, a.max_days, a.warn_days
+    );
+    println!("status:            {}", a.status.label());
 }
 
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
         usage();
     }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    let mut store = match UserExpiration::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "user" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_user(User {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    match args[1].as_str() {
+        "check" => {
+            let Some(user) = args.get(2) else {
+                usage();
+            };
+            match chage(user).and_then(|s| lib::parse_chage_l(&s).map_err(|e| e.to_string())) {
+                Ok(a) => {
+                    print_aging(user, &a);
+                    if a.status == lib::Status::Expired {
+                        std::process::exit(1);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
                 }
             }
-            Some("list") => {
-                for it in store.users() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
+        }
+        "shadow" => {
+            let Some(path) = args.get(2) else {
+                usage();
+            };
+            let mut buf = String::new();
+            match std::fs::File::open(path).and_then(|mut f| f.read_to_string(&mut buf)) {
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("read {path}: {e}");
+                    std::process::exit(1);
                 }
             }
-            _ => usage(),
-        },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+            // Today in days-since-epoch via the same civil algorithm the
+            // lib uses: expose through parse of chage? Simpler: compute
+            // here via SystemTime.
+            let today = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64 / 86400)
+                .unwrap_or(0);
+            let mut expired = 0;
+            let mut soon = 0;
+            for line in buf.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let name = line.split(':').next().unwrap_or("?");
+                match lib::parse_shadow_line(line) {
+                    Ok(a) => {
+                        let status = lib::status_from_shadow(&a, today);
+                        let until = lib::days_until_from_shadow(&a, today);
+                        println!(
+                            "{:<24} {:<12} min={} max={} warn={} until={}",
+                            name,
+                            status.label(),
+                            a.min_days,
+                            a.max_days,
+                            a.warn_days,
+                            until
+                                .map(|d| d.to_string())
+                                .unwrap_or_else(|| "never".into())
+                        );
+                        match status {
+                            lib::Status::Expired => expired += 1,
+                            lib::Status::ExpiringSoon => soon += 1,
+                            lib::Status::Ok => {}
+                        }
+                    }
+                    Err(e) => eprintln!("{name}: {e}"),
                 }
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
+            eprintln!("{expired} expired, {soon} expiring soon");
+            if expired > 0 {
+                std::process::exit(1);
+            }
+        }
+        "list" => {
+            // Enumerate login-capable users from /etc/passwd, run chage -l
+            // on each (skips failures gracefully).
+            let passwd = match std::fs::read_to_string("/etc/passwd") {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("read /etc/passwd: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let mut flagged = 0;
+            for line in passwd.lines() {
+                let fields: Vec<&str> = line.split(':').collect();
+                if fields.len() < 7 || fields[6].is_empty() || fields[6] == "/usr/sbin/nologin" {
+                    continue;
+                }
+                let user = fields[0];
+                if let Ok(out) = chage(user) {
+                    if let Ok(a) = lib::parse_chage_l(&out) {
+                        if a.status != lib::Status::Ok {
+                            print_aging(user, &a);
+                            println!();
+                            flagged += 1;
+                        }
+                    }
                 }
             }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("users: {}", store.user_count());
-            println!("events: {}", store.event_count());
+            if flagged == 0 {
+                println!("all accounts ok");
+            }
         }
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }
