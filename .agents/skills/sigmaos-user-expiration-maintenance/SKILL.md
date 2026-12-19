@@ -1,6 +1,6 @@
 ---
 name: sigmaos-user-expiration-maintenance
-description: Maintain SigmaOS-user-expiration (system): user expiration
+description: "Maintain SigmaOS-user-expiration (system): user expiration"
 ---
 
 # SigmaOS-user-expiration Maintenance & Parity Skill
