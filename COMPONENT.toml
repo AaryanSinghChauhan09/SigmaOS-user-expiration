@@ -7,7 +7,7 @@ description = "user expiration"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-user-expiration"]
 depends_on = []
 
 [maturity]
