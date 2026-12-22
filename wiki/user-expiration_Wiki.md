@@ -4,7 +4,7 @@ user expiration
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-user-expiration`
 - **Maturity:** Implemented
 - **Language:** rust
 
