@@ -20,7 +20,7 @@ Use this skill whenever modifying `SigmaOS-user-expiration` code, tests, manifes
 | **Language** | rust |
 | **License** | GPL-3.0-or-later |
 | **Tier** | Tier 2 |
-| **Provides** | "component" |
+| **Provides** | "sigmaos-user-expiration" |
 | **Depends on** | None declared |
 
 ## 2. Current Status
